@@ -1,5 +1,5 @@
 /* POP N POSE – public/app.js
-   Kamera, sesi foto, filter, bingkai, layout, stiker/teks, motion preview, unduh. */
+   Kamera, sesi foto, kualitas, filter, bingkai, layout, stiker/teks, motion preview, unduh (satuan/strip/ZIP), cetak. */
 (() => {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -13,12 +13,22 @@
     canvas: $('result-canvas'), stickers: $('sticker-palette'), textInput: $('custom-text-input'),
     btnText: $('btn-add-text'), btnMotion: $('btn-toggle-motion'), btnRetake: $('btn-retake'),
     btnDownload: $('btn-download-direct'),
+    qualitySel: $('quality-select'), thumbs: $('thumb-list'), btnPickAll: $('btn-pick-all'),
+    dlHint: $('dl-hint'), resInfo: $('res-info'),
+    copies: $('print-copies'), btnPrint: $('btn-print'), printArea: $('print-area'),
   };
   const ctx = el.canvas.getContext('2d');
 
   /* ---------- Konfigurasi ---------- */
-  const PHOTO_W = 600;
-  const PAD = 36, GAP = 20, FOOTER = 110;
+  const BASE_W = 600;                        // lebar foto pada skala 1x (kualitas Standar)
+  const PAD = 36, GAP = 20, FOOTER = 110;    // ukuran pada skala 1x, dikalikan skala saat digambar
+  const MAX_PIXELS = 16000000;               // batas aman luas canvas (Safari iOS ~16,7 juta piksel)
+  // photoW = lebar target tiap foto; cam = resolusi ideal yang diminta ke kamera
+  const QUALITY = {
+    std: { photoW: 600,  cam: { w: 1280, h: 960 } },
+    hd:  { photoW: 1200, cam: { w: 1920, h: 1080 } },
+    uhd: { photoW: 2160, cam: { w: 3840, h: 2160 } },
+  };
   const INK = '#1E1236';
   const FRAME_BG = { none: '#ffffff', 'frame-1': '#FF4D8D', 'frame-2': '#FFD23F', 'frame-3': '#35C4FF', 'frame-4': '#3EDBA0' };
   const CSS_FILTER = {
@@ -34,6 +44,7 @@
   const frameImgs = {};
   let motionTimer = null, motionStep = 0;
   let drag = null, raf = 0;
+  let photoW = BASE_W;
 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const setProgress = (t) => { if (el.progress) el.progress.textContent = t; };
@@ -65,7 +76,8 @@
     el.btnStart.disabled = true;
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
-      const v = { width: { ideal: 1280 }, height: { ideal: 960 } };
+      const q = QUALITY[el.qualitySel.value] || QUALITY.std;
+      const v = { width: { ideal: q.cam.w }, height: { ideal: q.cam.h } };
       const sel = el.camSel.value;
       if (sel === 'user' || sel === 'environment') v.facingMode = { ideal: sel };
       else if (sel) v.deviceId = { exact: sel };
@@ -113,7 +125,8 @@
     if (sh > vh) { sh = vh; sw = vh * r; }
     const sx = (vw - sw) / 2, sy = (vh - sh) / 2;
     const c = document.createElement('canvas');
-    c.width = PHOTO_W; c.height = Math.round(PHOTO_W / r);
+    const outW = Math.min(photoW, Math.floor(sw));   // tidak diperbesar melebihi resolusi asli kamera
+    c.width = outW; c.height = Math.round(outW / r);
     const g = c.getContext('2d', { willReadFrequently: true });
     if (mirrored) { g.translate(c.width, 0); g.scale(-1, 1); }
     g.drawImage(el.video, sx, sy, sw, sh, 0, 0, c.width, c.height);
@@ -129,12 +142,26 @@
     el.flash.classList.add('is-flashing');
   }
 
+  // Turunkan lebar foto bila total luas strip melebihi batas aman canvas.
+  function fitPhotoW(target, ratio, count) {
+    let w = target;
+    while (w > BASE_W) {
+      const s = w / BASE_W, cols = count === 4 ? 2 : 1, rows = Math.ceil(count / cols);
+      const W = 2 * PAD * s + cols * w + (cols - 1) * GAP * s;
+      const H = PAD * s + rows * Math.round(w / ratio) + (rows - 1) * GAP * s + FOOTER * s;
+      if (W * H <= MAX_PIXELS) break;
+      w -= 60;
+    }
+    return Math.max(w, BASE_W);
+  }
+
   async function startSession() {
     if (busy || !stream) return;
     busy = true; el.btnStart.disabled = true;
     photos = []; items = [];
     const total = el.layoutSel.value === 'grid-4' ? 4 : 3;
     const secs = parseInt(el.timerSel.value, 10) || 3;
+    photoW = fitPhotoW((QUALITY[el.qualitySel.value] || QUALITY.std).photoW, ratioValue(), total);
     try {
       for (let i = 0; i < total; i++) {
         setProgress(`Foto ${i + 1} dari ${total}. Bersiap!`);
@@ -160,8 +187,6 @@
   }
 
   /* ---------- Render hasil ---------- */
-  function cols() { return el.layoutSel.value === 'grid-4' ? 2 : 1; }
-
   function loadFrameImage(id) {
     if (id === 'none' || id in frameImgs) return;
     frameImgs[id] = null;
@@ -172,30 +197,32 @@
 
   function renderResult(reveal = photos.length) {
     if (!photos.length) return;
-    const pw = photos[0].width, ph = photos[0].height, c = photos.length === 4 ? 2 : 1, rows = Math.ceil(photos.length / c);
-    const W = PAD * 2 + c * pw + (c - 1) * GAP;
-    const H = PAD + rows * ph + (rows - 1) * GAP + FOOTER;
+    const pw = photos[0].width, ph = photos[0].height, k = pw / BASE_W;   // k = skala terhadap 1x
+    const pad = PAD * k, gap = GAP * k, footer = FOOTER * k;
+    const c = photos.length === 4 ? 2 : 1, rows = Math.ceil(photos.length / c);
+    const W = Math.round(pad * 2 + c * pw + (c - 1) * gap);
+    const H = Math.round(pad + rows * ph + (rows - 1) * gap + footer);
     if (el.canvas.width !== W || el.canvas.height !== H) { el.canvas.width = W; el.canvas.height = H; }
 
     ctx.fillStyle = FRAME_BG[frame] || '#fff';
     ctx.fillRect(0, 0, W, H);
-    if (frame !== 'none') { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 6; ctx.strokeRect(14, 14, W - 28, H - 28); }
+    if (frame !== 'none') { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 6 * k; ctx.strokeRect(14 * k, 14 * k, W - 28 * k, H - 28 * k); }
 
     photos.forEach((p, i) => {
-      const x = PAD + (i % c) * (pw + GAP), y = PAD + Math.floor(i / c) * (ph + GAP);
+      const x = pad + (i % c) * (pw + gap), y = pad + Math.floor(i / c) * (ph + gap);
       if (i < reveal) ctx.drawImage(p, x, y);
       else { ctx.fillStyle = 'rgba(255,255,255,.55)'; ctx.fillRect(x, y, pw, ph); }
-      ctx.strokeStyle = INK; ctx.lineWidth = 5; ctx.strokeRect(x, y, pw, ph);
+      ctx.strokeStyle = INK; ctx.lineWidth = 5 * k; ctx.strokeRect(x, y, pw, ph);
     });
 
     // Footer
-    const fy = H - FOOTER / 2;
+    const fy = H - footer / 2;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.font = '56px "Bagel Fat One", Impact, sans-serif';
-    ctx.lineJoin = 'round'; ctx.lineWidth = 9; ctx.strokeStyle = INK; ctx.fillStyle = '#fff';
-    ctx.strokeText('POP N POSE', W / 2, fy - 8); ctx.fillText('POP N POSE', W / 2, fy - 8);
-    ctx.font = '700 22px Nunito, sans-serif'; ctx.fillStyle = INK;
-    ctx.fillText(new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }), W / 2, fy + 34);
+    ctx.font = `${56 * k}px "Bagel Fat One", Impact, sans-serif`;
+    ctx.lineJoin = 'round'; ctx.lineWidth = 9 * k; ctx.strokeStyle = INK; ctx.fillStyle = '#fff';
+    ctx.strokeText('POP N POSE', W / 2, fy - 8 * k); ctx.fillText('POP N POSE', W / 2, fy - 8 * k);
+    ctx.font = `700 ${22 * k}px Nunito, sans-serif`; ctx.fillStyle = INK;
+    ctx.fillText(new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }), W / 2, fy + 34 * k);
 
     const img = frameImgs[frame];
     if (img) ctx.drawImage(img, 0, 0, W, H);
@@ -231,6 +258,8 @@
     try { await document.fonts.load('40px "Bagel Fat One"'); } catch (_) {}
     loadFrameImage(frame);
     renderResult();
+    buildThumbs();
+    el.resInfo.textContent = `Strip ${el.canvas.width} × ${el.canvas.height} px · tiap foto ${photos[0].width} × ${photos[0].height} px`;
     el.screenCapture.classList.add('hidden');
     el.screenResult.classList.remove('hidden');
     el.screenResult.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -302,26 +331,118 @@
     motionTimer = setInterval(tick, 650);
   }
 
-  /* ---------- Unduh ---------- */
-  function download() {
-    stopMotion();
-    el.canvas.toBlob((blob) => {
-      if (!blob) return;
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `popnpose-${Date.now()}.png`;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-    }, 'image/png');
+  /* ---------- Unduh (pilih: strip / foto satuan) ---------- */
+  const toBlob = (cv) => new Promise((res) => cv.toBlob(res, 'image/png'));
+
+  function saveBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
+  function buildThumbs() {
+    el.thumbs.innerHTML = '';
+    el.dlHint.textContent = '';
+    const add = (key, node, label, checked) => {
+      const lab = document.createElement('label');
+      lab.className = 'thumb';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox'; cb.value = key; cb.checked = checked;
+      cb.addEventListener('change', updatePickState);
+      const cap = document.createElement('span');
+      cap.textContent = label;
+      lab.append(cb, node, cap);
+      el.thumbs.appendChild(lab);
+    };
+    const icon = document.createElement('div');
+    icon.className = 'thumb-strip-icon'; icon.textContent = '🎞️';
+    add('strip', icon, 'Strip lengkap', true);
+    photos.forEach((p, i) => {
+      const t = document.createElement('canvas');
+      t.width = 160; t.height = Math.round(160 * p.height / p.width);
+      t.getContext('2d').drawImage(p, 0, 0, t.width, t.height);
+      add(String(i), t, `Foto ${i + 1}`, false);
+    });
+    updatePickState();
+  }
 
-  
+  const checks = () => [...el.thumbs.querySelectorAll('input[type="checkbox"]')];
+  const picked = () => checks().filter((c) => c.checked).map((c) => c.value);
+
+  function updatePickState() {
+    const n = picked().length;
+    el.btnDownload.textContent = `⬇️ Unduh Terpilih (${n})`;
+    el.btnDownload.disabled = n === 0;
+    el.btnPickAll.textContent = n === checks().length ? 'Kosongkan' : 'Pilih semua';
+    if (n > 0) el.dlHint.textContent = '';
+  }
+
+  async function downloadSelected() {
+    stopMotion();                               // pastikan strip tergambar lengkap
+    const keys = picked();
+    if (!keys.length) { el.dlHint.textContent = 'Centang minimal satu foto dulu.'; return; }
+    el.btnDownload.disabled = true;
+    try {
+      const ts = Date.now();
+      const files = [];
+      for (const key of keys) {
+        const isStrip = key === 'strip';
+        const blob = await toBlob(isStrip ? el.canvas : photos[+key]);
+        if (!blob) continue;
+        files.push({ blob, name: isStrip ? `popnpose-strip-${ts}.png` : `popnpose-foto-${+key + 1}-${ts}.png` });
+      }
+      if (files.length === 1) { saveBlob(files[0].blob, files[0].name); return; }
+      if (window.JSZip) {                       // beberapa file -> satu ZIP (lebih andal di browser HP)
+        const zip = new window.JSZip();
+        files.forEach((f) => zip.file(f.name, f.blob));
+        saveBlob(await zip.generateAsync({ type: 'blob', compression: 'STORE' }), `popnpose-${ts}.zip`);
+      } else {                                  // cadangan bila pustaka ZIP gagal dimuat
+        for (const f of files) { saveBlob(f.blob, f.name); await wait(400); }
+      }
+    } catch (e) {
+      console.error(e);
+      el.dlHint.textContent = 'Gagal menyiapkan unduhan. Coba lagi.';
+    } finally {
+      updatePickState();
+    }
+  }
+
+  /* ---------- Cetak ---------- */
+  async function printStrip() {
+    stopMotion();
+    const n = Math.min(50, Math.max(1, parseInt(el.copies.value, 10) || 1));
+    el.copies.value = n;
+    el.btnPrint.disabled = true;
+    try {
+      const blob = await toBlob(el.canvas);
+      const url = URL.createObjectURL(blob);
+      el.printArea.innerHTML = '';
+      const loads = [];
+      for (let i = 0; i < n; i++) {
+        const img = new Image();
+        img.alt = 'Strip foto POP N POSE';
+        img.src = url;
+        el.printArea.appendChild(img);
+        loads.push(img.decode().catch(() => {}));
+      }
+      await Promise.all(loads);
+      window.print();                           // dialog cetak browser; satu strip per halaman
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    } catch (e) {
+      console.error(e);
+    } finally {
+      el.btnPrint.disabled = false;
+    }
+  }
+  window.addEventListener('afterprint', () => { el.printArea.innerHTML = ''; });
 
   /* ---------- Retake ---------- */
   function retake() {
     stopMotion();
     photos = []; items = [];
+    el.thumbs.innerHTML = ''; el.printArea.innerHTML = '';
     el.screenResult.classList.add('hidden');
     el.screenCapture.classList.remove('hidden');
     startCamera();
@@ -365,7 +486,14 @@
   el.btnStart.addEventListener('click', startSession);
   el.btnMotion.addEventListener('click', toggleMotion);
   el.btnRetake.addEventListener('click', retake);
-  el.btnDownload.addEventListener('click', download);
+  el.btnDownload.addEventListener('click', downloadSelected);
+  el.btnPrint.addEventListener('click', printStrip);
+  el.btnPickAll.addEventListener('click', () => {
+    const all = checks(), on = !all.every((c) => c.checked);
+    all.forEach((c) => { c.checked = on; });
+    updatePickState();
+  });
+  el.qualitySel.addEventListener('change', () => { if (!busy) startCamera(); });
   
   /* ---------- Init ---------- */
   el.wrapper.dataset.ratio = el.ratioSel.value;
